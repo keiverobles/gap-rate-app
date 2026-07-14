@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gap Rate</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="container">
+    <h1>Gap Rate</h1>
+
+    <section class="rates">
+      <article class="card" id="card-bcv">
+        <span class="card-label">BCV</span>
+        <span class="card-sublabel">USD/VES</span>
+        <span class="card-value" id="value-bcv">—</span>
+        <div class="card-secondary-rate">
+          <span class="card-secondary-label">EUR/VES</span>
+          <span class="card-value-secondary" id="value-bcv-eur">—</span>
+        </div>
+        <span class="card-error" id="error-bcv"></span>
+      </article>
+      <article class="card" id="card-binance">
+        <span class="card-label">Binance P2P</span>
+        <span class="card-sublabel" id="sublabel-binance">USDT/VES (vender)</span>
+        <span class="card-value" id="value-binance">—</span>
+        <span class="card-filters" id="filters-binance"></span>
+        <span class="card-error" id="error-binance"></span>
+      </article>
+    </section>
+
+    <section class="gap-block" id="gap-block">
+      <span class="gap-label">Gap</span>
+      <span class="gap-value" id="value-gap">—</span>
+      <span class="gap-formula">(Binance sobre BCV)</span>
+    </section>
+
+    <footer class="toolbar">
+      <span class="updated" id="updated-at">Actualizando…</span>
+      <button type="button" id="btn-refresh" class="btn-refresh">↻ Actualizar</button>
+    </footer>
+
+    <section class="alert-panel" id="alert-panel">
+      <label class="alert-toggle">
+        <input type="checkbox" id="alert-blocked">
+        <span class="alert-toggle-ui"></span>
+        <span class="alert-toggle-text">
+          <span class="alert-title" id="alert-title">Alertas Telegram</span>
+          <span class="alert-detail" id="alert-detail">Gap ≥ 30 % · 8:00–20:00</span>
+        </span>
+      </label>
+    </section>
+
+    <section class="history">
+      <h2>Últimas consultas</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Hora</th>
+            <th>BCV</th>
+            <th>Binance</th>
+            <th>Gap %</th>
+          </tr>
+        </thead>
+        <tbody id="history-body">
+          <tr><td colspan="4" class="empty">Sin datos aún</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

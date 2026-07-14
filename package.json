@@ -1,0 +1,17 @@
+{
+  "name": "gap-rate-app",
+  "version": "1.0.0",
+  "description": "Compare BCV USD/VES vs Binance P2P USDT/VES gap",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cheerio": "1.0.0-rc.12",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.0"
+  }
+}
