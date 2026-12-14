@@ -2,6 +2,7 @@ const express = require('express');
 const https = require('https');
 const cheerio = require('cheerio');
 const path = require('path');
+const fs = require('fs');
 require('dotenv').config();
 
 const {
@@ -14,6 +15,15 @@ const {
 const PORT = process.env.PORT || 3847;
 const CACHE_TTL_MS = 60_000;
 const HISTORY_MAX = 5;
+
+// BCV publishes once a day (~17:00) and only occasionally in the morning,
+// so we don't want to hammer the site every minute.
+const BCV_TIMEZONE = 'America/Caracas';
+const BCV_QUIET_START_HOUR = Number(process.env.BCV_QUIET_START_HOUR ?? 9); // inclusive
+const BCV_QUIET_END_HOUR = Number(process.env.BCV_QUIET_END_HOUR ?? 18); // exclusive
+const BCV_TTL_MS = Number(process.env.BCV_TTL_MINUTES ?? 60) * 60 * 1000;
+const BCV_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const BCV_CACHE_FILE = path.join(__dirname, 'data', 'bcv-cache.json');
 
 const DEFAULT_PAY_TYPES = [
   'BancoDeVenezuela',
@@ -119,6 +129,152 @@ async function fetchBcvRates() {
   return { usd, eur };
 }
 
+function getBcvHour() {
+  const hour = new Intl.DateTimeFormat('en-US', {
+    timeZone: BCV_TIMEZONE,
+    hour: 'numeric',
+    hourCycle: 'h23',
+  }).format(new Date());
+  return parseInt(hour, 10);
+}
+
+function isBcvQuietWindow() {
+  const hour = getBcvHour();
+  return hour >= BCV_QUIET_START_HOUR && hour < BCV_QUIET_END_HOUR;
+}
+
+let bcvCache = null;
+let bcvInFlight = null;
+let bcvLastFailureMs = null;
+
+function loadBcvCache() {
+  if (bcvCache) return bcvCache;
+
+  let parsed = {};
+  try {
+    if (fs.existsSync(BCV_CACHE_FILE)) {
+      parsed = JSON.parse(fs.readFileSync(BCV_CACHE_FILE, 'utf8')) || {};
+    }
+  } catch (err) {
+    console.warn('[bcv] Caché ilegible, se ignora:', err.message);
+  }
+
+  const fetchedAt = typeof parsed.fetchedAt === 'string' ? parsed.fetchedAt : null;
+  bcvCache = {
+    usd: Number.isFinite(parsed.usd) ? parsed.usd : null,
+    eur: Number.isFinite(parsed.eur) ? parsed.eur : null,
+    fetchedAt,
+    fetchedMs: fetchedAt ? Date.parse(fetchedAt) : null,
+  };
+
+  if (bcvCache.usd != null) {
+    console.log(`[bcv] Último valor en caché: ${bcvCache.usd} (${fetchedAt})`);
+  }
+
+  return bcvCache;
+}
+
+function saveBcvCache(usd, eur, fetchedAt) {
+  bcvCache = { usd, eur, fetchedAt, fetchedMs: Date.parse(fetchedAt) };
+  try {
+    fs.mkdirSync(path.dirname(BCV_CACHE_FILE), { recursive: true });
+    fs.writeFileSync(
+      BCV_CACHE_FILE,
+      JSON.stringify({ usd, eur, fetchedAt }, null, 2)
+    );
+  } catch (err) {
+    console.warn('[bcv] No se pudo guardar el caché:', err.message);
+  }
+}
+
+function isBcvCacheFresh(cache) {
+  return (
+    cache.usd != null &&
+    cache.fetchedMs != null &&
+    Date.now() - cache.fetchedMs < BCV_TTL_MS
+  );
+}
+
+function bcvSnapshot(source, note = null, error = null) {
+  const cache = loadBcvCache();
+  return {
+    usd: cache.usd,
+    eur: cache.eur,
+    fetchedAt: cache.fetchedAt,
+    source,
+    note,
+    error,
+  };
+}
+
+// Single entry point for the BCV rate: applies the quiet-hours window and the
+// 60 min TTL, and shares one in-flight request between every caller.
+// `force` is only used by the manual refresh button (GET /api/rates?refresh=1):
+// it is the only path allowed to hit the BCV during the quiet window, before
+// the TTL expires or while a failed attempt is cooling down.
+async function getBcvRates({ force = false } = {}) {
+  const cache = loadBcvCache();
+
+  if (!force) {
+    if (isBcvQuietWindow()) {
+      return bcvSnapshot(
+        'quiet-hours',
+        `Sin consultas al BCV entre ${BCV_QUIET_START_HOUR}:00 y ${BCV_QUIET_END_HOUR}:00`,
+        cache.usd == null
+          ? `BCV: sin valor en caché dentro de la ventana de ${BCV_QUIET_START_HOUR}:00 a ${BCV_QUIET_END_HOUR}:00`
+          : null
+      );
+    }
+
+    if (isBcvCacheFresh(cache)) {
+      const ttlMin = Math.round(BCV_TTL_MS / 60_000);
+      return bcvSnapshot('cache', `Valor en caché (se consulta al BCV cada ${ttlMin} min)`);
+    }
+
+    if (bcvLastFailureMs && Date.now() - bcvLastFailureMs < BCV_RETRY_COOLDOWN_MS) {
+      const min = Math.ceil((BCV_RETRY_COOLDOWN_MS - (Date.now() - bcvLastFailureMs)) / 60_000);
+      return bcvSnapshot(
+        'stale',
+        `BCV sin respuesta; nuevo intento en ~${min} min`,
+        cache.usd == null ? 'BCV: no disponible' : null
+      );
+    }
+  }
+
+  if (bcvInFlight) return bcvInFlight;
+
+  bcvInFlight = (async () => {
+    try {
+      const { usd, eur } = await fetchBcvRates();
+      const fetchedAt = new Date().toISOString();
+      saveBcvCache(usd, eur, fetchedAt);
+      bcvLastFailureMs = null;
+      console.log(
+        `[bcv] Actualizado${force ? ' (manual)' : ''}: USD ${usd} — EUR ${eur ?? '—'}`
+      );
+      return { usd, eur, fetchedAt, source: 'live', note: null, error: null };
+    } catch (err) {
+      bcvLastFailureMs = Date.now();
+      if (cache.usd != null) {
+        console.warn('[bcv] Falló la consulta, se usa el último valor:', err.message);
+        return bcvSnapshot('stale', 'No se pudo consultar el BCV, se muestra el último valor', null);
+      }
+      return {
+        usd: null,
+        eur: null,
+        fetchedAt: null,
+        source: 'unavailable',
+        note: null,
+        error: err.message,
+      };
+    } finally {
+      bcvInFlight = null;
+    }
+  })();
+
+  return bcvInFlight;
+}
+
 async function fetchBinanceUsdtVes(payTypes = DEFAULT_PAY_TYPES) {
   const response = await fetch(
     'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search',
@@ -167,22 +323,31 @@ async function fetchBinanceUsdtVes(payTypes = DEFAULT_PAY_TYPES) {
   return bestPrice;
 }
 
-async function fetchRates({ recordHistory = true } = {}) {
+async function fetchRates({ recordHistory = true, forceBcv = false } = {}) {
   const fetchedAt = new Date().toISOString();
   const [bcvResult, binanceResult] = await Promise.allSettled([
-    fetchBcvRates(),
+    getBcvRates({ force: forceBcv }),
     fetchBinanceUsdtVes(),
   ]);
 
-  const bcvValue =
-    bcvResult.status === 'fulfilled' ? bcvResult.value.usd : null;
-  const bcvEurValue =
-    bcvResult.status === 'fulfilled' ? bcvResult.value.eur : null;
+  const bcv =
+    bcvResult.status === 'fulfilled'
+      ? bcvResult.value
+      : {
+          usd: null,
+          eur: null,
+          fetchedAt: null,
+          source: 'unavailable',
+          note: null,
+          error: bcvResult.reason?.message || 'BCV: error desconocido',
+        };
+
+  const bcvValue = bcv.usd;
+  const bcvEurValue = bcv.eur;
   const binanceValue =
     binanceResult.status === 'fulfilled' ? binanceResult.value : null;
 
-  const bcvError =
-    bcvResult.status === 'rejected' ? bcvResult.reason.message : null;
+  const bcvError = bcv.error;
   const binanceError =
     binanceResult.status === 'rejected' ? binanceResult.reason.message : null;
 
@@ -206,7 +371,10 @@ async function fetchRates({ recordHistory = true } = {}) {
         value: bcvEurValue,
       },
       error: bcvError,
-      fetchedAt,
+      note: bcv.note,
+      source: bcv.source,
+      stale: bcv.source !== 'live',
+      fetchedAt: bcv.fetchedAt,
     },
     binance: {
       label: 'Binance USDT/VES',
@@ -220,6 +388,7 @@ async function fetchRates({ recordHistory = true } = {}) {
       percent: gapPercent,
       formula: '(binance - bcv) / bcv * 100',
     },
+    refreshedAt: fetchedAt,
     fromCache: false,
     history: [...history],
   };
@@ -252,7 +421,8 @@ app.get('/api/rates', async (req, res) => {
   }
 
   try {
-    const data = await fetchRates();
+    // forceRefresh comes from the UI button: it bypasses the BCV policy too.
+    const data = await fetchRates({ forceBcv: forceRefresh });
     cache = { data, timestamp: Date.now() };
 
     // Fire Telegram on each real rates update (not cache), without blocking the response.
@@ -275,5 +445,9 @@ app.get('/api/rates', async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Gap Rate App running at http://localhost:${PORT}`);
+  const ttlMin = Math.round(BCV_TTL_MS / 60_000);
+  console.log(
+    `[bcv] Sin consultas al BCV de ${BCV_QUIET_START_HOUR}:00 a ${BCV_QUIET_END_HOUR}:00 (${BCV_TIMEZONE}); fuera de esa ventana cada ${ttlMin} min`
+  );
   startAlertScheduler(fetchRates);
 });

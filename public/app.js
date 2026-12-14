@@ -6,6 +6,7 @@ const els = {
   binance: document.getElementById('value-binance'),
   gap: document.getElementById('value-gap'),
   gapBlock: document.getElementById('gap-block'),
+  noteBcv: document.getElementById('note-bcv'),
   errorBcv: document.getElementById('error-bcv'),
   errorBinance: document.getElementById('error-binance'),
   cardBcv: document.getElementById('card-bcv'),
@@ -37,6 +38,16 @@ function formatTime(isoString) {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
+  });
+}
+
+function formatDateTime(isoString) {
+  if (!isoString) return '—';
+  return new Date(isoString).toLocaleString('es-VE', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
   });
 }
 
@@ -127,6 +138,15 @@ function renderRates(data) {
   els.errorBcv.textContent = data.bcv?.error || '';
   els.errorBinance.textContent = data.binance?.error || '';
 
+  const bcv = data.bcv;
+  if (bcv?.value != null && bcv.source !== 'live') {
+    els.noteBcv.textContent = `Dato del ${formatDateTime(bcv.fetchedAt)}`;
+    els.noteBcv.title = bcv.note || '';
+  } else {
+    els.noteBcv.textContent = '';
+    els.noteBcv.title = '';
+  }
+
   const payLabels = data.binance?.payTypeLabels;
   els.filtersBinance.textContent = payLabels?.length
     ? payLabels.join(' · ')
@@ -136,7 +156,7 @@ function renderRates(data) {
   els.gap.textContent = formatGap(gap);
   els.gap.className = `gap-value ${getGapColorClass(gap)}`;
 
-  const ts = data.bcv?.fetchedAt || data.binance?.fetchedAt;
+  const ts = data.refreshedAt || data.binance?.fetchedAt;
   const cacheNote = data.fromCache ? ' (cache)' : '';
   els.updatedAt.textContent = ts
     ? `Actualizado: ${formatTime(ts)}${cacheNote}`
